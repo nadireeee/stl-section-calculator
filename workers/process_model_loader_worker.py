@@ -2,33 +2,58 @@
 from PyQt5.QtCore import QThread, pyqtSignal
 from multiprocessing import Process, Pipe
 import numpy as np
-import tempfile, os, traceback
-import os, tempfile
+import os
+import tempfile
+import traceback
 
-def _child_load(file_path, conn):
+
+def _resolve_tmp_dir() -> str:
+    """
+    Geçici klasörü belirler.
+    - Öncelik: PROJECT_TMP_DIR ortam değişkeni
+    - Aksi halde: sistemin geçici klasörü (tempfile.gettempdir)
+    """
+    tmp = os.environ.get("PROJECT_TMP_DIR")
+    if tmp:
+        return tmp
+    return tempfile.gettempdir()
+
+
+def _child_load(file_path: str, conn):
+    """
+    Ayrı bir süreçte modeli yükler, V/F/C/S dizilerini sıkıştırılmış .npz
+    dosyasına yazar ve dosya yolunu üst sürece gönderir.
+    """
     try:
         from adapters.model_loader import ModelLoader
+
         loader = ModelLoader()
         ok = loader.load_model(file_path)
         if not ok:
             conn.send({"ok": False, "err": f"Model could not be loaded: {file_path}"})
             return
 
-        V = loader.get_vertices()  # normalized
+        # Normalleştirilmiş veriler
+        V = loader.get_vertices()
         F = loader.get_faces()
         C = loader.center
         S = loader.scale
 
-        # Use a temp folder on D drive
-        TMP_DIR = r"D:\temp"
+        # Esnek geçici klasör: D:\ gibi sabit disklere bağlı değil
+        TMP_DIR = _resolve_tmp_dir()
         os.makedirs(TMP_DIR, exist_ok=True)
 
-        tmp = tempfile.NamedTemporaryFile(prefix="mesh_", suffix=".npz", dir=TMP_DIR, delete=False)
+        # Geçici NPZ dosyası
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="mesh_", suffix=".npz", dir=TMP_DIR, delete=False
+        )
         tmp_path = tmp.name
         tmp.close()
+
         np.savez_compressed(tmp_path, V=V, F=F, C=C, S=S)
 
         conn.send({"ok": True, "path": tmp_path})
+
     except Exception as e:
         conn.send({"ok": False, "err": f"{e}\n{traceback.format_exc()}"})
     finally:
@@ -39,8 +64,12 @@ def _child_load(file_path, conn):
 
 
 class ProcessModelLoaderWorker(QThread):
+    """
+    Modeli ayrı bir süreçte yükler; tamamlandığında (V, F, C, S) sinyali yollar.
+    Hata durumunda 'error' sinyali yayar.
+    """
     loaded = pyqtSignal(object, object, object, object)  # (V, F, C, S)
-    error  = pyqtSignal(str)
+    error = pyqtSignal(str)
 
     def __init__(self, file_path: str):
         super().__init__()
@@ -49,14 +78,15 @@ class ProcessModelLoaderWorker(QThread):
         self._parent_conn = None
 
     def cancel(self):
-        """Called when UI is closing or the user cancels."""
+        """UI kapanırken ya da kullanıcı iptal ettiğinde çağrılır."""
         try:
             self.requestInterruption()
         except Exception:
             pass
         try:
             if self._parent_conn is not None:
-                self._parent_conn.close()   # breaks poll/recv inside run()
+                # run() içindeki poll/recv döngüsünü kırar
+                self._parent_conn.close()
         except Exception:
             pass
         try:
@@ -75,7 +105,7 @@ class ProcessModelLoaderWorker(QThread):
 
         msg = None
         try:
-            # Check in short intervals: exit if cancellation requested
+            # Kısa aralıklarla kontrol: iptal istenmişse çık
             while True:
                 if self.isInterruptionRequested():
                     break
@@ -97,7 +127,7 @@ class ProcessModelLoaderWorker(QThread):
             except Exception:
                 pass
 
-        # If cancelled, exit silently without emitting any signals
+        # İptal edildiyse sinyal göndermeden sessizce çık
         if msg is None:
             return
 
